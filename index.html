@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="light only">
+<title>Syzyf</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cg fill='none' stroke='%23000'%3E%3Ccircle cx='16' cy='16' r='13' stroke-width='2.5'/%3E%3Cellipse cx='15' cy='15' rx='10' ry='12'/%3E%3Cellipse cx='13' cy='13' rx='7' ry='9'/%3E%3C/g%3E%3C/svg%3E">
+<style>
+html,body{margin:0;height:100%;background:#fff;overflow:hidden;overscroll-behavior:none}
+canvas{position:fixed;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;
+-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;cursor:default}
+</style>
+</head>
+<body>
+<canvas id="c" tabindex="0" role="application" aria-label="Syzyf. Pchaj głaz spacją lub dotknięciem ekranu, w rytmie kroków. M wycisza dźwięk."></canvas>
+<script>
+(() => {
+'use strict';
+
+/* ───────── ustawienia ───────── */
+const DT = 1 / 120;            // stały krok fizyki
+const BEAT = 0.58;             // idealny odstęp pchnięć = czas jednego kroku [s]
+const G = 9.8;
+const PUSH = 8.2;              // siła wypoczętego Syzyfa przy idealnym rytmie
+const DRAG = 4.3;
+const SEG = 0.15;              // odcinek nici [m]
+const MAX_NODES = 1500;
+const ARCS_BASE = 200, ARCS_STEP = 5, ARCS_MAX = 460, ARC_PTS = 20;
+const WHISTLE_AT = 10, SMILE_AT = 25;
+const SAVE = 'syzyf.v1';
+
+const { sin, cos, abs, min, max, exp, sqrt, floor, PI, hypot, atan2, round } = Math;
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => (t = clamp(t, 0, 1), t * t * (3 - 2 * t));
+
+function rng(seed) {
+  return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed);
+    t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; };
+}
+
+/* ───────── zapis ───────── */
+let attempts = 0, best = 0, learned = false;      // learned: gracz złapał rytm, podpowiedzi zbędne
+try { const d = JSON.parse(localStorage.getItem(SAVE)) || {};
+  attempts = max(0, d.attempts | 0); best = clamp(+d.best || 0, 0, 150); learned = d.learned === true; } catch (e) {}
+function save() { try { localStorage.setItem(SAVE, JSON.stringify({ attempts, best, learned })); } catch (e) {} }
+const setTitle = () => { document.title = attempts ? 'Syzyf · próba ' + (attempts + 1) : 'Syzyf'; };
+setTitle();
+
+/* ───────── stok: płasko na dole, coraz stromiej ───────── */
+const slopeAt = s => s <= 0 ? 0 : (60 * PI / 180) * (1 - exp(-s / 34));
+const S_MAX = 200, TS = 0.05, TN = S_MAX / TS;
+const gx = new Float32Array(TN + 1), gy = new Float32Array(TN + 1);
+for (let i = 1; i <= TN; i++) { const a = slopeAt((i - .5) * TS); gx[i] = gx[i-1] + cos(a) * TS; gy[i] = gy[i-1] + sin(a) * TS; }
+const XN = floor(gx[TN] / TS), sByX = new Float32Array(XN + 1);
+for (let i = 0, j = 0; i <= XN; i++) { while (j < TN - 1 && gx[j+1] < i * TS) j++; sByX[i] = (j + clamp((i * TS - gx[j]) / (gx[j+1] - gx[j]), 0, 1)) * TS; }
+const groundX = s => { if (s <= 0) return s; const f = min(s / TS, TN - 1.001), i = f | 0; return lerp(gx[i], gx[i+1], f - i); };
+const groundYs = s => { if (s <= 0) return 0; const f = min(s / TS, TN - 1.001), i = f | 0; return lerp(gy[i], gy[i+1], f - i); };
+const sOfX = x => { if (x <= 0) return x; const f = min(x / TS, XN - 1.001), i = f | 0; return lerp(sByX[i], sByX[i+1], f - i); };
+
+/* ───────── głaz: łuki w 3D ───────── */
+const arcs = new Float32Array(ARCS_MAX * ARC_PTS * 3), arcW = new Uint8Array(ARCS_MAX);
+{
+  const r = rng(1942);
+  // Zwoje wokół osi toczenia dają gęstą obręcz, rodzina wokół "bieguna" i łuki losowe otwarte wnętrze.
+  let pole = 0;
+  for (let a = 0; a < ARCS_MAX; a++) {
+    let ux, uy, uz, h, sweep, kind;
+    const roll = r();
+    if (a < 150 ? a % 6 === 0 : a % 14 === 0) {
+      kind = 1; const k = pole++;
+      h = 1 - Math.pow(((k * 0.618) % 1), .8) * 1.05; const t = .85 + (r() - .5) * .16, p = .6 + (r() - .5) * .2;
+      ux = sin(t) * cos(p); uy = sin(t) * sin(p); uz = cos(t); sweep = PI * (1.3 + r() * .7);
+    } else if (roll < .13) {
+      kind = 2; const z = r() * 2 - 1, p = r() * 2 * PI, q = sqrt(1 - z * z);
+      ux = q * cos(p); uy = q * sin(p); uz = z; h = (r() - .5) * .9; sweep = PI * (.35 + r() * .8);
+    } else {
+      kind = 0; const t = Math.pow(r(), 1.2) * .5, p = r() * 2 * PI;
+      ux = sin(t) * cos(p); uy = sin(t) * sin(p); uz = cos(t); h = (r() - .5) * .7; sweep = PI * (.5 + r() * 1.1);
+    }
+    h = clamp(h, -.97, .97);
+    // baza prostopadła do osi
+    let bx = -uy, by = ux, bz = 0, l = hypot(bx, by); if (l < 1e-3) { bx = 1; by = 0; l = 1; } bx /= l; by /= l;
+    const cx = uy * bz - uz * by, cy = uz * bx - ux * bz, cz = ux * by - uy * bx;
+    const rad = sqrt(1 - h * h), a0 = r() * 2 * PI, shell = .955 + r() * .045, drift = (r() - .5) * .1;
+    for (let i = 0; i < ARC_PTS; i++) {
+      const t = i / (ARC_PTS - 1), an = a0 + sweep * t, c = cos(an) * rad, s = sin(an) * rad, hh = h + drift * t, o = (a * ARC_PTS + i) * 3;
+      let X = bx*c + cx*s + ux*hh, Y = by*c + cy*s + uy*hh, Z = bz*c + cz*s + uz*hh; const L = shell / hypot(X, Y, Z);
+      arcs[o] = X * L; arcs[o+1] = Y * L; arcs[o+2] = Z * L;
+    }
+    arcW[a] = kind === 0 ? (a < ARCS_BASE && r() < .24 ? 1 : 0) : (a < ARCS_BASE && r() < .45 ? 1 : 0);
+  }
+}
+
+const ball = { mode: 'rest', s: 0, v: 0, phi: 0, R: 1, r: 1, m: 1, frac: 1, count: ARCS_BASE, x: 0, y: 0, from: 0, t: 0, spin: 0 };
+function sizeBall() {
+  ball.count = min(ARCS_MAX, ARCS_BASE + attempts * ARCS_STEP);
+  ball.m = 1 + min(.3, attempts * .007);
+  ball.R = 1.3 * sqrt(ball.m);
+}
+function placeBall() {
+  ball.r = ball.R * (.1 + .9 * sqrt(ball.frac));
+  const a = slopeAt(ball.s);
+  ball.x = groundX(ball.s) - sin(a) * ball.r; ball.y = groundYs(ball.s) + cos(a) * ball.r;
+}
+sizeBall(); placeBall();
+
+/* ───────── nić: Verlet w 3D (x, y, z = głębia stoku) ───────── */
+const F = () => new Float32Array(MAX_NODES + 4);
+const X = F(), Y = F(), Z = F(), PX = F(), PY = F(), PZ = F(), curl = F();
+let nodes = 0, total = 0, emitted = 0, windAcc = 0;
+const rim = { x: 0, y: 0, z: 0, px: 0, py: 0, pz: 0 };
+function rimPoint() {
+  rim.px = rim.x; rim.py = rim.y; rim.pz = rim.z;
+  const k = ball.r * .97, w = sin(ball.phi * .31) * .75, q = sqrt(1 - w * w);
+  rim.x = ball.x + cos(ball.phi) * k * q; rim.y = ball.y + sin(ball.phi) * k * q; rim.z = w * k * 1.25 + .3;
+}
+function threadStart() {
+  total = round(clamp(40 + ball.s * 5.2, 60, MAX_NODES * SEG - 2) / SEG);
+  nodes = 0; emitted = 0;
+  const r = rng(attempts * 77 + 5); let k = 1, left = 0, rad = .5;
+  for (let i = 0; i < total; i++) {      // pamięć zwoju: każdy fragment chce się skręcić po swojemu
+    if (left-- <= 0) { left = 14 + r() * 50; rad = .3 + r() * r() * 1.25; if (r() < .22) k = -k; }
+    curl[i] = lerp(i ? curl[i-1] : 0, k * SEG * SEG / (2 * rad), .3);
+  }
+  rimPoint(); rimPoint();
+}
+function emit(target) {
+  const n = target - nodes; if (n <= 0) return;
+  for (let j = 1; j <= n && nodes < total; j++) {
+    const t = j / n, i = nodes++, vx = (rim.x - rim.px) * .62, vy = (rim.y - rim.py) * .62, vz = (rim.z - rim.pz) * .8;
+    X[i] = lerp(rim.px, rim.x, t); Y[i] = lerp(rim.py, rim.y, t); Z[i] = lerp(rim.pz, rim.z, t);
+    PX[i] = X[i] - vx; PY[i] = Y[i] - vy; PZ[i] = Z[i] - vz - (Math.random() - .5) * .006;
+  }
+}
+const contact = new Uint8Array(MAX_NODES + 4);
+function threadStep(winding) {
+  const n = nodes; if (n < 2) return;
+  const grav = G * (winding ? .8 : .5) * DT * DT;   // nić jest lekka, pętle opadają wolniej niż głaz
+  for (let i = 0; i < n; i++) {
+    let vx = (X[i] - PX[i]) * .996, vy = (Y[i] - PY[i]) * .996, vz = (Z[i] - PZ[i]) * .99;
+    const sp = vx*vx + vy*vy + vz*vz; if (sp > .09) { const k = .3 / sqrt(sp); vx *= k; vy *= k; vz *= k; }
+    PX[i] = X[i]; PY[i] = Y[i]; PZ[i] = Z[i];
+    X[i] += vx; Y[i] += vy - grav; Z[i] += vz;
+  }
+  // skręt: na ziemi w płaszczyźnie stoku, w powietrzu w płaszczyźnie toczenia
+  const kc = winding ? .03 : .2;
+  for (let i = 1; i < n - 1; i++) {
+    let tx = X[i+1] - X[i-1], ty = Y[i+1] - Y[i-1], tz = Z[i+1] - Z[i-1];
+    const l = 1 / (sqrt(tx*tx + ty*ty + tz*tz) + 1e-5); tx *= l; ty *= l; tz *= l;
+    let nx, ny, nz; const c = curl[i];
+    if (contact[i]) { nx = tz; ny = 0; nz = -(tx * .8 + ty * .6); } else { nx = -ty; ny = tx; nz = 0; }
+    const dx = ((X[i-1] + X[i+1]) * .5 + nx * c - X[i]) * kc, dy = ((Y[i-1] + Y[i+1]) * .5 + ny * c - Y[i]) * kc, dz = ((Z[i-1] + Z[i+1]) * .5 + nz * c - Z[i]) * kc;
+    X[i] += dx; Y[i] += dy; Z[i] += dz;
+    X[i-1] -= dx * .5; Y[i-1] -= dy * .5; Z[i-1] -= dz * .5; X[i+1] -= dx * .5; Y[i+1] -= dy * .5; Z[i+1] -= dz * .5;
+  }
+  const last = n - 1, pinned = ball.mode === 'unroll' || winding, iters = winding ? 4 : 6;
+  for (let it = 0; it < iters; it++) {
+    if (pinned) { X[last] = rim.x; Y[last] = rim.y; Z[last] = rim.z; }
+    // od głazu na zewnątrz, więc szarpnięcie przechodzi przez całą nić w jednym przebiegu
+    const far = winding ? .9 : .5, near = 1 - far, push = winding ? .06 : .45;
+    for (let i = last - 1; i >= 0; i--) {
+      const j = i + 1, dx = X[i] - X[j], dy = Y[i] - Y[j], dz = Z[i] - Z[j], d = sqrt(dx*dx + dy*dy + dz*dz) + 1e-6;
+      let k = (d - SEG) / d; if (d < SEG) k *= push;
+      const a = (j === last && pinned) ? 1 : far, b = (j === last && pinned) ? 0 : near;
+      X[i] -= dx * k * a; Y[i] -= dy * k * a; Z[i] -= dz * k * a;
+      X[j] += dx * k * b; Y[j] += dy * k * b; Z[j] += dz * k * b;
+    }
+  }
+  for (let i = 0; i < n; i++) {
+    if (Z[i] > 2.6) Z[i] += (2.6 - Z[i]) * .2; else if (Z[i] < -1.1) Z[i] += (-1.1 - Z[i]) * .2;
+    const s = sOfX(X[i]), h = groundYs(s) + .015;
+    if (Y[i] < h) {
+      const a = slopeAt(s), c = cos(a), sn = sin(a), pen = (h - Y[i]) * c;
+      X[i] -= sn * pen; Y[i] += c * pen;
+      const vt = ((X[i] - PX[i]) * c + (Y[i] - PY[i]) * sn) * (winding ? .985 : .955);
+      PX[i] = X[i] - vt * c; PY[i] = Y[i] - vt * sn; PZ[i] = Z[i] - (Z[i] - PZ[i]) * .9; contact[i] = 1;
+    } else contact[i] = 0;
+  }
+}
+
+/* ───────── Syzyf ───────── */
+const THIGH = .5, SHIN = .5, TORSO = .64, UPPER = .36, FORE = .36;
+const REACH_BACK = 1.86;                         // biodra za punktem styku głazu
+const man = {
+  mode: 'push', s: 0, f: 1, t: 0, dist: 0, fat: 0, fc: 0, px: 0, py: 0, rh: 0, amp: 0, lastTap: -9, streak: 0,
+  foot: [{ s: -2.5, from: 0, to: 0, t: 1, dur: BEAT, lift: 0 }, { s: -1.8, from: 0, to: 0, t: 1, dur: BEAT, lift: 0 }], next: 0, time: 0,
+  j: new Float32Array(14), old: new Float32Array(14), blend: 1, breath: 0, pitch: [0, 0], sway: 0, swayV: 0, lastX: 0, mood: 0, sweat: 0, dizzy: 0, tapping: 0
+};
+const hipS = () => ball.s - ball.R * .93 - (REACH_BACK - 1.0);
+man.s = hipS();
+man.foot[0].s = man.s - .5; man.foot[1].s = man.s + .2;
+
+let clock = 0, hurry = 0, tallyT = 1, ready = true, readyAt = 0, noteT = 0;
+const notes = [], dust = [];
+
+function startBlend() { const ox = groundX(man.s), oy = groundYs(man.s); for (let i = 0; i < 14; i += 2) { man.old[i] = man.j[i] - ox; man.old[i+1] = man.j[i+1] - oy; } man.blend = 0; }
+
+function tap() {
+  audio.start();
+  if (!ready && man.mode !== 'push' || ball.mode === 'unroll' || ball.mode === 'wind') { hurry = .6; return; }
+  if (ball.mode === 'rest') { if (!ready) { hurry = .6; return; } ball.mode = 'push'; ready = false; man.lastTap = -9; man.rh = .5; man.fat = 0; man.time = 0; man.streak = 0; }
+  const gap = clock - man.lastTap; man.lastTap = clock;
+  let q = gap > 5 ? .6 : exp(-Math.pow((gap - BEAT) / .15, 2));
+  const again = gap > 1;                         // po przerwie łapie rytm od nowa, bez kary
+  if (again) q = max(q, .45);
+  man.streak = q > .55 && !again ? man.streak + 1 : again ? man.streak : 0;
+  if (hintA > .2) { const s = cueFoot(), early = gap < BEAT - .13; if (early || q > .4) pops.push({ x: groundX(s) + .05, y: groundYs(s) + .05, t: 0, ok: !early, r: lerp(.62, .17, gap / BEAT) }); }
+  if (!learned && man.streak >= 6) { learned = true; save(); }
+  if (gap < .3) man.dizzy = .8;
+  if (gap < .36) { man.fat += .012 + .035 * (1 - gap / .36); q *= .3; }
+  man.rh += (q - man.rh) * .4; man.amp = .36 + .64 * man.rh;
+  const other = man.foot[1 - man.next]; if (other.t < 1) { other.s = lerp(other.from, other.to, smooth(other.t)); other.t = 1; other.lift = 0; }
+  const f = man.foot[man.next]; f.from = f.s; f.t = 0; f.dur = BEAT;
+  const slow = 1 - clamp(ball.v, 0, 1);      // na stromiźnie drobi, ale zostaje w wykroku
+  f.to = man.fc + max(ball.v, .02) * BEAT + lerp(.2, man.next ? .27 : -.36, slow); man.next = 1 - man.next;
+  audio.shove(q);
+}
+
+function fall() {
+  ball.mode = 'unroll'; ball.v = min(ball.v, -.6); ball.from = ball.s; ball.t = 0;
+  attempts++; best = max(best, ball.s); if (ball.s < 5) learned = false; save(); setTitle();
+  threadStart();
+  startBlend(); man.mode = 'down'; man.t = 0; hurry = 0;
+}
+
+function stepPush() {
+  const a = slopeAt(ball.s), sn = sin(a), since = clock - man.lastTap, load = sn * ball.m;
+  let thrust = 0;
+  if (since < BEAT) thrust = PUSH * man.amp * (.78 + .34 * sin(PI * since / BEAT));
+  else thrust = PUSH * man.amp * .78 * exp(-(since - BEAT) * 7);
+  thrust *= 1 - .3 * man.fat;
+  const brace = clamp(1 - (since - 1.1) / 2.6, .3, 1), hold = 10 * brace * (1 - .35 * man.fat) / ball.m;
+  let acc = thrust / ball.m - G * sn - DRAG * ball.v;
+  if (acc < 0 && ball.v <= .02) { acc += hold; if (acc >= 0 && ball.v + acc * DT >= 0) { acc = 0; ball.v = 0; } }
+  ball.v += acc * DT; ball.s += ball.v * DT; ball.phi -= ball.v / ball.r * DT;
+  if (ball.s < 0) { ball.s = 0; ball.v = max(0, ball.v); }
+  // zmęczenie: łagodny stok pozwala odetchnąć, stromy nie
+  man.time += DT;
+  man.fat += (.1 * Math.pow(load, 1.55) + .02 * (1 - exp(-man.time / 60)) - .05 * exp(-man.time / 50) * max(0, 1 - load * 2.2) * (since > .5 ? 1.6 : 1)) * DT;
+  man.fat = clamp(man.fat, 0, 1);
+  if (ball.s > 1.2 && (man.fat >= 1 || ball.v < -1.1)) return fall();
+  if (man.fat >= 1) man.fat = .97;
+  placeBall();
+}
+
+function stepUnroll() {
+  ball.t += DT;
+  const a = slopeAt(ball.s);
+  ball.v += (-G * sin(a) / 1.3 - ball.v * .22 - (ball.s < 1.5 ? ball.v * 2.2 : .0)) * DT;
+  if (ball.s > 0 && ball.v > -1.4) ball.v = max(-1.4, ball.v - 2 * DT);
+  ball.s += ball.v * DT; ball.phi -= ball.v / max(ball.r, .3) * DT;
+  if (ball.s < 0) { ball.s = 0; ball.v = 0; }
+  const d = 1 - ball.s / ball.from;
+  const e = Math.pow(clamp((d - .03) / .9, 0, 1), .92);
+  ball.frac = 1 - e; placeBall(); rimPoint(); emit(floor(e * total));
+  threadStep(false);
+  if (ball.s <= 0) { ball.s = 0; ball.t = 0; ball.mode = 'wind'; ball.spin = 0; windAcc = 0; nodes = max(nodes, 2); }
+}
+
+function stepWind() {
+  const k = hurry > 0 ? 1.7 : 1;
+  ball.t += DT;
+  const w = smooth((ball.t - .45) / 1.3);                    // chwila ciszy, potem coraz szybciej
+  ball.spin = w * 15 * k; ball.phi += ball.spin * DT;
+  windAcc += w * total / 2.6 * k * DT;
+  while (windAcc >= 1 && nodes > 0) { windAcc--; nodes--; }
+  const f = 1 - nodes / total;
+  if (f > ball.frac) ball.frac = f;
+  ball.phi += 0; placeBall(); ball.y += abs(sin(ball.t * 31)) * .03 * w * (1 - ball.frac);
+  rimPoint(); threadStep(true);
+  if (nodes < 3) { nodes = 0; ball.mode = 'rest'; ball.frac = 1; ball.v = 0; ball.spin = 0; sizeBall(); placeBall(); audio.thump(1); puff(0, 8); }
+}
+
+function puff(s, n) { const x = groundX(s), y = groundYs(s); for (let i = 0; i < n; i++) dust.push({ x: x + (Math.random() - .5) * .3, y: y + .03, vx: (Math.random() - .5) * 2.2, vy: .5 + Math.random() * 1.2, t: 0 }); }
+
+function stepMan() {
+  const m = man; m.t += DT; m.dizzy = max(0, m.dizzy - DT); m.blend = min(1, m.blend + DT / .38);
+  const breathRate = .28 + m.fat * .95; m.breath = (m.breath + breathRate * DT) % 1;
+  if (m.mode === 'push') {
+    m.s = hipS();
+    // stopy trzymają się pod środkiem ciężkości, a nie prostopadle do stoku
+    { const v = sOfX(m.px); m.fc = v + (m.py - groundYs(v)) * sin(slopeAt(v)) * .3; }
+    for (const f of m.foot) {
+      if (f.t < 1) {
+        f.t = min(1, f.t + DT / f.dur); f.s = lerp(f.from, f.to, smooth(f.t)); f.lift = sin(PI * f.t) * .13;
+        if (f.t >= 1) { f.lift = 0; if (ball.mode === 'push') { audio.step(); puff(f.s, 3); } }
+      }
+      f.s = clamp(f.s, m.fc - .66, m.fc + .42);
+    }
+    m.tapping = 0;
+    if (ready) { const ph = beatPhase(), F = m.foot[1]; m.tapping = ph > .35 ? sin(PI * Math.pow((ph - .35) / .65, .8)) : 0; F.lift = .065 * m.tapping;
+      if (ph < DT / BEAT * 1.01 && clock - readyAt > BEAT / 2) audio.step(.5); }
+  } else if (m.mode === 'down') {
+    if (m.t > 1.25 / (hurry > 0 ? 1.6 : 1)) { startBlend(); m.mode = 'look'; m.t = 0; m.f = -1; }
+  } else if (m.mode === 'look') {
+    m.fat = max(0, m.fat - .3 * DT);
+    if (m.t > (hurry > 0 ? .5 : 1.4)) { startBlend(); m.mode = 'walk'; m.t = 0; m.dist = 0; }
+  } else {
+    m.fat = max(0, m.fat - .3 * DT);
+    // poza kadrem droga w dół się skraca, w kadrze zawsze idzie spokojnie
+    const edge = cam.right + 1.2; if (ball.mode !== 'unroll' && groundX(m.s) > edge) m.s = sOfX(edge);
+    const target = hipS(), v = (hurry > 0 ? 3.6 : 2.1) * smooth(m.t / .4) * (ball.mode === 'unroll' ? 1 : 1);
+    const wait = ball.mode === 'wind' && m.s < ball.R + 1.2;
+    if (!wait) { m.s -= v * DT; m.dist += v * DT; }
+    if (ball.mode === 'rest' && m.s <= target) {
+      m.s = target; startBlend(); m.mode = 'push'; m.f = 1; m.fat = 0;
+      m.foot[0].s = target - .5; m.foot[1].s = target + .1; m.foot[0].t = m.foot[1].t = 1; m.foot[0].lift = m.foot[1].lift = 0;
+      ready = true; readyAt = clock; m.next = 0; tallyT = 0; hurry = 0;
+    }
+  }
+  pose();
+  m.mood = attempts >= SMILE_AT ? 1 : attempts >= WHISTLE_AT ? .75 : .2;
+  // rąbek, sznur i broda: sprężyna goniąca biodra
+  { const vx = clamp((m.j[0] - m.lastX) / DT, -5, 5); m.lastX = m.j[0]; m.swayV += ((-vx * .035 - m.sway) * 90 - m.swayV * 9) * DT; m.sway = clamp(m.sway + m.swayV * DT, -.16, .16); }
+  if (m.mode === 'push' && m.fat > .45 && (m.sweat -= DT) <= 0) { m.sweat = .5 - m.fat * .36; dust.push({ x: m.j[4] - .05, y: m.j[5] + .16, vx: -.6 - Math.random() * .9, vy: 1 + Math.random() * .8, t: 0 }); }
+  // gwizdanie
+  const whistling = attempts >= WHISTLE_AT && (m.mode === 'walk' || (m.mode === 'push' && m.fat < .35 && ball.mode !== 'unroll'));
+  if (whistling) { noteT -= DT; if (noteT <= 0) { const d = audio.whistle(m.mode === 'walk' ? 1 : .55); noteT = d;
+    if (d < .7) notes.push({ x: m.j[4] + m.f * .3, y: m.j[5] + .15, t: 0, k: Math.random(), f: m.f }); } }
+}
+
+/* stawy: 0 biodro, 1 bark, 2 głowa, 3 dłoń bliższa, 4 dłoń dalsza, 5 stopa A, 6 stopa B */
+function pose() {
+  const m = man, j = m.j, gxs = groundX(m.s), gys = groundYs(m.s), a = slopeAt(m.s), c = cos(a), s = sin(a);
+  const tilt = (i, v) => { m.pitch[i] += (v - m.pitch[i]) * .14; };
+  const br = sin(m.breath * 2 * PI), put = (i, x, y) => { j[i*2] = x; j[i*2+1] = y; };
+  if (m.mode === 'push') {
+    const aB = slopeAt(ball.s), cb = cos(aB), sb = sin(aB), f = m.fat, t = clamp((clock - m.lastTap) / BEAT, 0, 1.6);
+    const shove = ball.mode === 'push' ? (t < 1 ? sin(PI * t) : 0) : 0, idle = ball.mode === 'push' ? 0 : 1;
+    const hn = lerp(.02, -.22, f), hr = sqrt(1 - hn * hn);
+    const hx = ball.x - cb * ball.R * hr - sb * ball.R * hn, hy = ball.y - sb * ball.R * hr + cb * ball.R * hn;
+    const lean = lerp(.94, .6, f) - aB * .42 + idle * .2 - shove * .1;        // kąt tułowia względem stoku
+    const ext = .5 + shove * .07 - f * .07;
+    const shx = hx - cb * ext + sb * (.02 - .03 * br * (.3 + f)), shy = hy - sb * ext - cb * (.02 - .03 * br * (.3 + f));
+    const tr = f * f * .022, q1 = sin(clock * 61) * tr, q2 = sin(clock * 47 + 1) * tr;
+    const T = TORSO, hpx = shx - T * (cb * cos(lean) - sb * sin(lean)) + q1, hpy = shy - T * (sb * cos(lean) + cb * sin(lean)) + q2;
+    m.px = hpx; m.py = hpy; put(0, hpx, hpy); put(1, shx, shy);
+    const ha = lean + aB + lerp(.15, -.5, f * f) + .1 * shove; put(2, shx + cos(ha) * .3, shy + sin(ha) * .3);
+    // zmęczony opuszcza bliższą dłoń, więc twarz zostaje widoczna nad ramieniem
+    const h2 = hn - .2 * smooth(f * 1.3), r2 = sqrt(1 - h2 * h2); put(3, ball.x - cb * ball.R * r2 - sb * ball.R * h2, ball.y - sb * ball.R * r2 + cb * ball.R * h2); put(4, hx + .13 * -sb * 1.2 + .02, hy + .17);
+    for (let i = 0; i < 2; i++) { const F = m.foot[i]; const x = groundX(F.s), y = groundYs(F.s), an = slopeAt(F.s); put(5 + i, x - sin(an) * F.lift + .06 * cos(an), y + .06 * sin(an) + cos(an) * F.lift);
+      tilt(i, ready && i === 1 ? -.45 * m.tapping : F.t < 1 ? .5 * sin(PI * F.t) : clamp((m.fc - F.s - .02) * 1.7, 0, .85)); }
+  } else if (m.mode === 'down') {
+    const d = smooth(m.t / .4), dr = .02 * br;
+    put(0, gxs - .1 - s * .44, gys + .46 * c + dr);
+    put(1, gxs + .42 * c - s * .55, gys + .42 * s + lerp(.95, .8, d) + dr);
+    put(2, gxs + .72 * c - s * .5, gys + .72 * s + .78 + dr);
+    const h1 = m.s + .72, h2 = m.s + .55; put(3, groundX(h1), groundYs(h1) + .03); put(4, groundX(h2), groundYs(h2) + .03);
+    put(5, groundX(m.s - .55), groundYs(m.s - .55)); put(6, groundX(m.s - .3), groundYs(m.s - .3)); tilt(0, 1.15); tilt(1, .9);
+  } else {
+    const look = m.mode === 'look', st = 1.15, f = -1, L = 1.05 - .05 * s - (attempts >= SMILE_AT ? 0 : .02), sway = look ? 0 : 1;
+    const ph = m.dist / st, bob = look ? .01 * br : abs(sin(ph * 2 * PI)) * .035;
+    // przed 10. próbą zgarbiony, potem prosty, po 25. spaceruje z rękami za plecami
+    const hx = gxs, hy = gys + L - .03 + bob, slump = 1 - m.mood, stroll = attempts >= SMILE_AT && !look;
+    const ln = (look ? .12 : .05 + .1 * s) + slump * .2, shX = hx + f * TORSO * ln, shY = hy + TORSO * (1 - ln * ln * .5); put(0, hx, hy); put(1, shX, shY);
+    put(2, shX + f * (.06 + slump * .1), shY + .3 - slump * .05 + (look ? 0 : sin(ph * 4 * PI) * .008));
+    const sw = sin(ph * 2 * PI) * lerp(.2, .32, m.mood) * sway;
+    if (stroll) { put(3, hx - f * .15, hy + .13); put(4, hx - f * .17, hy + .1); }
+    else { put(3, shX + f * (.05 + sw), shY - .62 + abs(sw) * .25); put(4, shX + f * (.05 - sw), shY - .62 + abs(sw) * .25); }
+    if (look && m.t < 1.1) { const w = smooth(m.t / .3) * smooth((1.1 - m.t) / .3), wipe = sin(m.t * 9) * .05; put(3, lerp(j[6], shX + f * (.24 + wipe), w), lerp(j[7], shY + .34, w)); }   // ociera czoło
+    for (let i = 0; i < 2; i++) {
+      let u = (ph + i * .5) % 1, o, lift = 0, pt = 0;
+      if (look) o = i ? .16 : -.12; else if (u < .6) { o = lerp(.38, -.28, u / .6); pt = u < .1 ? -.3 * (1 - u / .1) : max(0, u - .38) * 3.2; } else { const q = (u - .6) / .4; o = lerp(-.28, .38, smooth(q)); lift = sin(PI * q) * .1; pt = lerp(.7, -.3, smooth(q)); }
+      const fs = m.s - o; put(5 + i, groundX(fs), groundYs(fs) + lift); tilt(i, pt);
+    }
+  }
+  if (m.blend < 1) { const k = smooth(m.blend); for (let i = 0; i < 14; i += 2) { j[i] = lerp(m.old[i] + gxs, j[i], k); j[i+1] = lerp(m.old[i+1] + gys, j[i+1], k); } }
+}
+
+/* ───────── kamera ───────── */
+const cam = { x: -.6, y: 1.6, z: 1.3, right: 20, left: -20, scale: 60 };
+let W = 0, H = 0, dpr = 1, base = 60;
+function camTarget() {
+  const wide = min(1, W / base / 16);
+  if (ball.mode === 'unroll') return [ball.x + (3.2 * (1 - ball.s / max(ball.from, 1)) + 1.6) * wide * wide, ball.y + .8, .6, 3.2];
+  if (ball.mode === 'wind') return [4.6 * wide * wide, 2.6, .62, 2];
+  if (man.mode !== 'push') { const mx = groundX(man.s); return [clamp(mx * .5, -.8, 4), 1.7 + max(0, mx * .12), mx < 5 ? 1.12 : .85, 1.6]; }
+  if (ready) return [-.62, 1.75, 1.3, 2];
+  return [ball.x - .7, ball.y + .2, 1.12, 4];
+}
+function stepCam() {
+  const [x, y, z, k] = camTarget(), e = 1 - exp(-k * DT);
+  cam.x += (x - cam.x) * e; cam.y += (y - cam.y) * e; cam.z += (z - cam.z) * (1 - exp(-1.9 * DT));
+  cam.scale = base * cam.z; cam.right = cam.x + W / 2 / cam.scale; cam.left = cam.x - W / 2 / cam.scale;
+}
+
+function step() {
+  clock += DT; hurry = max(0, hurry - DT); tallyT = min(1, tallyT + DT / .5);
+  if (ball.mode === 'push') stepPush(); else if (ball.mode === 'unroll') stepUnroll(); else if (ball.mode === 'wind') stepWind();
+  stepMan(); stepHints(); stepCam();
+  for (let i = dust.length; i--;) { const d = dust[i]; d.t += DT; d.vy -= 6 * DT; d.x += d.vx * DT; d.y += d.vy * DT; if (d.t > .4) dust.splice(i, 1); }
+  for (let i = notes.length; i--;) { const n = notes[i]; n.t += DT; if (n.t > 1.5) notes.splice(i, 1); }
+}
+
+/* ───────── rysunek ───────── */
+const cv = document.getElementById('c'), g = cv.getContext('2d', { alpha: false });
+let quality = 0, boil = 0, boilN = -1, LW = 1.5;
+const J = new Float32Array(4096); { const r = rng(7); for (let i = 0; i < 4096; i++) J[i] = r() * 2 - 1; }
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const jit = i => J[(i * 7 + boil * 977) & 4095];
+const sx = x => (x - cam.x) * cam.scale + W / 2, sy = y => H * .54 - (y - cam.y) * cam.scale;
+const INK = '#0b0b0b', BACK = '#c4c4c4';
+
+/* linia z ręki: ścieżka przez punkty ekranowe z drganiem */
+function trace(p, seed, amp, close, curve) {
+  const n = p.length >> 1; g.beginPath();
+  const qx = i => p[(i % n) * 2] + jit(seed + i * 3) * amp, qy = i => p[(i % n) * 2 + 1] + jit(seed + i * 3 + 1) * amp;
+  if (!curve) { g.moveTo(qx(0), qy(0)); for (let i = 1; i < n + (close ? 1 : 0); i++) g.lineTo(i === n ? qx(0) + jit(seed + 90) * amp : qx(i), i === n ? qy(0) : qy(i)); return; }
+  if (close) { let ax = qx(0), ay = qy(0), bx = qx(n - 1), by = qy(n - 1); g.moveTo((ax + bx) / 2, (ay + by) / 2);
+    for (let i = 0; i < n; i++) { const cx = qx(i), cy = qy(i), dx = qx(i + 1), dy = qy(i + 1); g.quadraticCurveTo(cx, cy, (cx + dx) / 2, (cy + dy) / 2); } }
+  else { g.moveTo(qx(0), qy(0)); for (let i = 1; i < n - 1; i++) { const cx = qx(i), cy = qy(i); g.quadraticCurveTo(cx, cy, (cx + qx(i + 1)) / 2, (cy + qy(i + 1)) / 2); } g.lineTo(qx(n - 1), qy(n - 1)); }
+}
+function sketch(p, seed, o = {}) {
+  const { w = LW, amp = 1, passes = 2, close = false, curve = true, fill = null, color = INK } = o;
+  for (let k = 0; k < passes; k++) {
+    trace(p, seed + k * 131, amp, close, curve);
+    if (fill && k === 0) { g.fillStyle = fill; g.fill(); }
+    g.strokeStyle = color; g.lineWidth = w * (k ? .6 : 1); g.stroke();
+  }
+}
+
+function drawFar() {
+  // jedna blada grań w tle, z paralaksą
+  const p = [], par = .12, st = 46;
+  const off = cam.x * cam.scale * par, i0 = floor((off - 60) / st), n = floor(W / st) + 5;
+  for (let i = i0; i < i0 + n; i++) p.push(i * st - off, H * .54 - 60 + cam.y * cam.scale * par * .5 - (J[(i * 31) & 4095] * 26 + sin(i * .5) * 34 + sin(i * .17) * 46) - H * .12);
+  sketch(p, i0 * 3, { w: .8, passes: 1, color: '#d6d6d6', curve: false, amp: .8 });
+}
+
+function drawGround() {
+  const st = .4, s0 = floor(sOfX(cam.left - 1) / st) - 1, s1 = min(floor(sOfX(cam.right + 1) / st) + 2, (S_MAX - 1) / st | 0);
+  for (let k = 0; k < 2; k++) {
+    g.beginPath();
+    let lx = 0, ly = 0;
+    for (let i = s0; i <= s1; i++) {
+      const s = i * st, rough = J[(i * 13 + k * 501) & 4095] * .035 - k * .035;
+      const x = sx(groundX(s)) + jit(i * 5 + k * 9) * .7, y = sy(groundYs(s) + rough) + jit(i * 5 + 2 + k * 9) * .8;
+      if (i === s0) g.moveTo(x, y); else g.quadraticCurveTo(lx, ly, (lx + x) / 2, (ly + y) / 2); lx = x; ly = y;
+    }
+    g.strokeStyle = INK; g.lineWidth = LW * (k ? .6 : 1.05); g.stroke();
+  }
+  // drobiazgi na stoku: trawa, kamyki, rysy
+  const c0 = floor(s0 * st / 1.7), c1 = floor(s1 * st / 1.7), u = cam.scale;
+  for (let c = c0; c <= c1; c++) {
+    const r = J[(c * 57 + 11) & 4095], s = (c + J[(c * 91 + 3) & 4095] * .4) * 1.7, gX = groundX(s), gY = groundYs(s), a = slopeAt(s), x = sx(gX), y = sy(gY);
+    if (r > .35) { g.beginPath(); for (let b = 0; b < 4; b++) { const o = (b - 1.5) * .05 * u, h = (.12 + abs(J[(c * 7 + b) & 4095]) * .16) * u; g.moveTo(x + o, y - o * Math.tan(a)); g.quadraticCurveTo(x + o * 1.2, y - h * .6 - o * Math.tan(a), x + o * 2.6 + jit(c * 9 + b) * 1.3, y - h - o * Math.tan(a)); } g.lineWidth = LW * .6; g.strokeStyle = INK; g.stroke(); }
+    else if (r < -.45) { const w = (.09 + abs(r) * .09) * u, p = []; for (let b = 0; b < 6; b++) { const t = b / 6 * 2 * PI; p.push(x + cos(t) * w, y - w * .45 - sin(t) * w * .7 + cos(t) * w * -sin(a)); } sketch(p, c * 17, { w: LW * .7, close: true, fill: '#fff', amp: .7 }); }
+    else if (c > 1) { g.beginPath(); for (let b = 0; b < 3; b++) { const o = b * .13 * u, yy = y + (.24 + .1 * J[(c * 3 + b) & 4095]) * u; g.moveTo(x + o + jit(c + b) * .8, yy - o * Math.tan(a)); g.lineTo(x + o - .12 * u, yy + .16 * u - o * Math.tan(a)); } g.lineWidth = LW * .5; g.strokeStyle = '#8a8a8a'; g.stroke(); }
+  }
+  // patyk wbity w najwyższym osiągniętym miejscu
+  if (best > 3) { const x = groundX(best), y = groundYs(best); if (x > cam.left - 1 && x < cam.right + 1) {
+    sketch([sx(x), sy(y - .1), sx(x + .02), sy(y + .4), sx(x + .05), sy(y + .95)], 801, { amp: .7 });
+    sketch([sx(x + .05), sy(y + .93), sx(x + .42), sy(y + .8), sx(x + .04), sy(y + .62)], 811, { amp: .8, curve: false, w: LW * .8 }); } }
+}
+
+/* licznik prób: kreski wyryte w ziemi pod punktem startu */
+function drawTally() {
+  if (!attempts || cam.left > 3) return;
+  const shown = min(attempts, 300), done = tallyT < 1 || !ready ? shown - (ready ? 1 : (ball.mode === 'push' ? 0 : 1)) : shown;
+  g.strokeStyle = INK; g.lineWidth = max(1, LW * .8); g.beginPath();
+  for (let i = 0; i < shown; i++) {
+    const part = i < done ? 1 : ready ? smooth(tallyT) : 0; if (!part) continue;
+    const grp = floor(i / 5), row = floor(grp / 10), col = grp % 10, k = i % 5, x0 = -2.75 + col * .43, y0 = -.42 - row * .42, a = J[(i * 3) & 4095] * .02, b = J[(i * 3 + 1) & 4095] * .02;
+    const x1 = k < 4 ? x0 + k * .075 + a : x0 - .05, y1 = k < 4 ? y0 : y0 - .22, x2 = k < 4 ? x0 + k * .075 + b : x0 + .28, y2 = k < 4 ? y0 - .27 : y0 - .04;
+    g.moveTo(sx(x1) + jit(i) * .5, sy(y1) + jit(i + 7) * .5); g.lineTo(sx(lerp(x1, x2, part)) + jit(i + 3) * .5, sy(lerp(y1, y2, part)));
+  }
+  g.stroke();
+}
+
+/* pismo z odcinków, siatka 4×6 */
+const GL = { S:'453616050413334241301001', Y:'062346 2320', Z:'06460040', F:'460600 0333' };
+function write(str, cx, y, h, w, seed) {
+  const u = h / 6, adv = u * 5.8; let x = cx - (str.length * adv - u * 1.8) / 2;
+  for (let n = 0; n < str.length; n++, x += adv) { const gl = GL[str[n]]; if (!gl) continue;
+    gl.split(' ').forEach((st, k) => { const p = []; for (let i = 0; i < st.length; i += 2) p.push(sx(x + st[i] * u), sy(y + st[i+1] * u)); sketch(p, seed + n * 37 + k * 11, { w, curve: false, amp: min(1.1, h * cam.scale * .03), passes: h > .5 ? 3 : 1 }); }); }
+}
+function drawTitle() {
+  if (cam.left > 4 || (ball.mode !== 'rest' && ball.mode !== 'push')) return;
+  write('SYZYF', -.65, 3.72, .72, LW * 1.1, 300);
+}
+
+/* głaz */
+const proj = new Float32Array(ARCS_MAX * ARC_PTS * 3);
+const YAW = .42, PITCH = .3, cyw = cos(YAW), syw = sin(YAW), cpt = cos(PITCH), spt = sin(PITCH);
+function drawBall() {
+  const n = max(3, round(ball.count * ball.frac)), R = ball.r * cam.scale, bx = sx(ball.x), by = sy(ball.y), c = cos(ball.phi), s = sin(ball.phi);
+  if (bx < -R * 2 || bx > W + R * 2 || by < -R * 2 || by > H + R * 2) return;
+  const stride = quality > 1 ? 2 : 1, dense = clamp(R / 95, .5, 1.25);
+  // toczenie wokół osi poprzecznej, potem lekki obrót widoku, żeby linie przechodziły z przodu na tył
+  for (let a = 0; a < n; a++) {
+    const jx = jit(a * 3) * .7, jy = jit(a * 3 + 1) * .7, k = R * (1 + jit(a * 3 + 2) * .008);
+    for (let i = 0; i < ARC_PTS; i++) {
+      const o = (a * ARC_PTS + i) * 3, x0 = arcs[o], y0 = arcs[o+1], z0 = arcs[o+2];
+      const x = x0 * c - y0 * s, y = x0 * s + y0 * c, x2 = x * cyw + z0 * syw, z2 = -x * syw + z0 * cyw;
+      proj[o] = bx + x2 * k + jx; proj[o+1] = by - (y * cpt - z2 * spt) * k + jy; proj[o+2] = y * spt + z2 * cpt;
+    }
+  }
+  g.beginPath(); g.arc(bx, by, R * .985, 0, 2 * PI); g.fillStyle = '#fff'; g.fill();
+  const thin = 1 - .42 * (n - ARCS_BASE) / (ARCS_MAX - ARCS_BASE) * (n > ARCS_BASE ? 1 : 0);
+  for (let pass = 0; pass < 3; pass++) {
+    g.strokeStyle = pass ? INK : BACK; g.lineWidth = (pass === 0 ? .5 * thin : pass === 1 ? .72 * thin : 1.3 * thin) * dense * LW / 1.5;
+    let batch = 0; g.beginPath();
+    for (let a = 0; a < n; a++) {
+      if (pass && arcW[a] !== pass - 1) continue;
+      let pen = false;
+      for (let i = 0; i < ARC_PTS; i += stride) {
+        const o = (a * ARC_PTS + i) * 3, on = pass ? proj[o+2] >= -.02 : proj[o+2] < .02;
+        if (on) { if (pen) g.lineTo(proj[o], proj[o+1]); else g.moveTo(proj[o], proj[o+1]); }
+        pen = on;
+      }
+      if (++batch === 12) { g.stroke(); g.beginPath(); batch = 0; }
+    }
+    g.stroke();
+  }
+  // obrys kreślony od nowa 12 razy na sekundę
+  const k = ball.frac < .3 ? 2 : 4;
+  for (let q = 0; q < k; q++) { g.beginPath(); const e = R * (1 - q * .012 + jit(q * 5 + 40) * .008); g.ellipse(bx + jit(q * 5 + 41) * 1.3, by + jit(q * 5 + 42) * 1.3, e, e * (1 + jit(q * 5 + 43) * .012), jit(q + 44) * 3, 0, 2 * PI * (.86 + .12 * jit(q + 50))); g.lineWidth = LW * (q ? .6 : 1) * dense; g.strokeStyle = INK; g.stroke(); }
+}
+
+/* nić */
+function drawThread() {
+  const n = nodes; if (n < 3) return;
+  const CH = 22, px = i => sx(X[i] - Z[i] * .12) + jit(i * 2) * .55, py = i => sy(Y[i] - Z[i] * .42) + jit(i * 2 + 1) * .55;
+  for (let a = 0; a < n - 1; a += CH) {
+    const b = min(n - 1, a + CH); const m = (a + b) >> 1, mx = sx(X[m]), my = sy(Y[m]), pad = CH * SEG * cam.scale;
+    if (mx < -pad || mx > W + pad || my < -pad || my > H + pad) continue;
+    g.beginPath();
+    let cx = px(a), cy = py(a);
+    if (a) g.moveTo((px(a - 1) + cx) / 2, (py(a - 1) + cy) / 2); else g.moveTo(cx, cy);
+    for (let i = a; i < b; i++) { const nx = px(i + 1), ny = py(i + 1); g.quadraticCurveTo(cx, cy, (cx + nx) / 2, (cy + ny) / 2); cx = nx; cy = ny; }
+    if (b === n - 1) g.lineTo(cx, cy);
+    const z = Z[m]; g.strokeStyle = z < -.5 ? '#6a6a6a' : z < .2 ? '#3c3c3c' : INK; g.lineWidth = LW * clamp(1 + z * .24 + J[(a * 5) & 4095] * .15, .75, 1.6); g.stroke();
+  }
+}
+
+/* postać */
+const kn = { x: 0, y: 0, ex: 0, ey: 0 };
+function ik(ax, ay, bx, by, l1, l2, bend) {
+  let dx = bx - ax, dy = by - ay, d = hypot(dx, dy) || 1e-4; const L = (l1 + l2) * .995;
+  if (d > L) { bx = ax + dx / d * L; by = ay + dy / d * L; dx = bx - ax; dy = by - ay; d = L; }
+  const q = clamp((l1*l1 + d*d - l2*l2) / (2 * l1 * d), -1, 1), an = atan2(dy, dx) + bend * Math.acos(q);
+  kn.x = ax + cos(an) * l1; kn.y = ay + sin(an) * l1; kn.ex = bx; kn.ey = by;
+}
+/* Sylwetka: oś (staw–staw–staw) i osobne profile mięśni po stronie zgięcia i po przeciwnej. [położenie 0..2, zgięcie, tył] */
+const LEG = [[0,.115,.13],[.3,.125,.115],[.62,.1,.085],[.88,.082,.062],[1,.08,.056],[1.14,.062,.07],[1.36,.05,.1],[1.62,.043,.07],[1.86,.036,.04],[2,.036,.042]];
+const ARM = [[-.17,.035,.05],[-.1,.062,.074],[0,.076,.086],[.2,.08,.085],[.5,.058,.066],[.85,.044,.046],[1,.042,.046],[1.2,.052,.056],[1.45,.047,.048],[1.8,.031,.031],[2,.031,.03]];
+function limb(ax, ay, kx, ky, bx, by, prof, side, seed, blend) {
+  const l1 = hypot(kx - ax, ky - ay) || 1, l2 = hypot(bx - kx, by - ky) || 1, ux = -(ky - ay) / l1 * side, uy = (kx - ax) / l1 * side, vx = -(by - ky) / l2 * side, vy = (bx - kx) / l2 * side;
+  const A = [], B = [];
+  for (const [t, w, q] of prof) {
+    const k = smooth((t - .8) / .4); let nx = lerp(ux, vx, k), ny = lerp(uy, vy, k); const l = max(.6, hypot(nx, ny)); nx /= l; ny /= l;
+    const x = t < 1 ? lerp(ax, kx, t) : lerp(kx, bx, t - 1), y = t < 1 ? lerp(ay, ky, t) : lerp(ky, by, t - 1);
+    A.push(sx(x + nx * w), sy(y + ny * w)); B.unshift(sx(x - nx * q), sy(y - ny * q));
+  }
+  // blend: bark bez kreski od góry, żeby ramię wyrastało z tułowia
+  if (blend) { g.beginPath(); g.moveTo(A[0], A[1]); for (const p of [A, B]) for (let i = 0; i < p.length; i += 2) g.lineTo(p[i], p[i+1]); g.fillStyle = '#fff'; g.fill(); sketch([...A.slice(4), ...B.slice(0, -2)], seed, { amp: .5 }); }
+  else sketch([...A, ...B], seed, { close: true, fill: '#fff', amp: .55 });
+  return [ux, uy, vx, vy];
+}
+/* loki: jedna linia zapętlona wzdłuż krzywej */
+function curls(pt, n, r, seed, w) {
+  const p = [], N = n * 7; for (let i = 0; i <= N; i++) { const t = i / N, a = i / 7 * 2 * PI, c = pt(t), q = r * (.8 + .35 * J[(seed + (i / 7 | 0) * 5) & 4095]); p.push(c[0] + cos(a) * q, c[1] + sin(a) * q); }
+  sketch(p, seed, { passes: 1, w, amp: .45 });
+}
+function strokes(list, w, seed, color = INK) { g.beginPath(); list.forEach((q, i) => { g.moveTo(q[0] + jit(seed + i * 2) * .5, q[1] + jit(seed + i * 2 + 1) * .5); q.length > 4 ? g.quadraticCurveTo(q[2], q[3], q[4], q[5]) : g.lineTo(q[2] + jit(seed + i * 3) * .5, q[3]); }); g.lineWidth = w; g.strokeStyle = color; g.stroke(); }
+
+function drawMan() {
+  const m = man, j = m.j, f = m.f; if (j[0] < cam.left - 2 || j[0] > cam.right + 2) return;
+  const u = cam.scale, push = m.mode === 'push', fine = u > 36, tr = push ? m.fat * m.fat * .035 : 0, hx = j[0], hy = j[1], bx = j[2], by = j[3];
+  let tx = bx - hx, ty = by - hy; const tl = hypot(tx, ty) || 1; tx /= tl; ty /= tl; const nx = -ty * f, ny = tx * f;   // n: w stronę pleców
+  const S = (x, y) => [sx(x), sy(y)];
+
+  const hand = (i, ex, ey, kx, ky, seed) => {
+    const l = hypot(ex - kx, ey - ky) || 1; let dx = (ex - kx) / l, dy = (ey - ky) / l, px, py, open = push && m.blend > .6;
+    if (open) { const rx = ball.x - ex, ry = ball.y - ey, q = hypot(rx, ry) || 1; px = rx / q; py = ry / q; dx = -py; dy = px; if (dy < 0) { dx = -dx; dy = -dy; } ex -= px * .02; ey -= py * .02; }
+    else { px = -dy * f; py = dx * f; }
+    const P = (a, b) => S(ex + dx * a + px * b, ey + dy * a + py * b);
+    if (open) {   // dłoń płasko na głazie, palce rozstawione
+      sketch([...P(-.05,-.035), ...P(.03,-.045), ...P(.075,-.015), ...P(.075,.03), ...P(-.04,.035)], seed, { close: true, fill: '#fff', amp: .35, w: LW * .85 });
+      const F = []; for (let k = 0; k < 4; k++) { const o = -.028 + k * .02; F.push([...P(.06, o), ...P(.1, o * 1.4), ...P(.135 - abs(k - 1.4) * .014, o * 1.7 + .012)]); } F.push([...P(-.01, -.035), ...P(.02, -.075), ...P(.055, -.075)]);
+      strokes(F, LW * .95, seed + 9);
+    } else {
+      sketch([...P(-.03,-.032), ...P(.05,-.042), ...P(.105,-.02), ...P(.1,.03), ...P(.03,.042), ...P(-.03,.032)], seed, { close: true, fill: '#fff', amp: .35, w: LW * .85 });
+      if (fine) strokes([[...P(.055,-.02), ...P(.1,-.005)], [...P(.05,.008), ...P(.095,.016)], [...P(0,.034), ...P(.05,.06), ...P(.075,.03)]], LW * .6, seed + 9);
+    }
+  };
+  const arm = (i, seed, ox) => {
+    const ax = bx + nx * ox - tx * .05, ay = by + ny * ox - ty * .05, bend = -f;
+    ik(ax, ay, j[i*2], j[i*2+1], UPPER, FORE, bend); const kx = kn.x, ky = kn.y, ex = kn.ex, ey = kn.ey;
+    const [vx, vy, wx, wy] = limb(ax, ay, kx, ky, ex, ey, ARM, bend, seed, true);
+    if (fine) strokes([[...S(lerp(ax,kx,.36) - vx*.02, lerp(ay,ky,.36) - vy*.02), ...S(lerp(ax,kx,.55) + vx*.015, lerp(ay,ky,.55) + vy*.015), ...S(lerp(ax,kx,.78) - vx*.005, lerp(ay,ky,.78) - vy*.005)], [...S(lerp(kx,ex,.15) - wx*.01, lerp(ky,ey,.15) - wy*.01), ...S(lerp(kx,ex,.5) - wx*.015, lerp(ky,ey,.5) - wy*.015)]], LW * .5, seed + 40);
+    hand(i, ex, ey, kx, ky, seed + 60);
+  };
+  const thigh = [];
+  const leg = (i, seed) => {
+    const n = i - 5, gxx = j[i*2], gyy = j[i*2+1], a = slopeAt(sOfX(gxx)), pit = a * f - m.pitch[n];       // pitch > 0: pięta w górze
+    const fx = cos(pit) * f, fy = sin(pit), qx = -fy * f, qy = fx * f;                                    // przód stopy i góra stopy
+    const tx0 = gxx - fx * .15 + qx * .085, ty0 = gyy - fy * .15 + qy * .085;
+    ik(hx, hy, tx0, ty0, THIGH, SHIN, f); const t = sin(clock * 73 + i * 2) * tr, kx = kn.x + t, ky = kn.y + t * .4, ax = kn.ex, ay = kn.ey;
+    thigh[n] = [kx, ky];
+    const [vx, vy, wx, wy] = limb(hx, hy, kx, ky, ax, ay, LEG, f, seed);
+    if (fine) strokes([[...S(kx + vx*.055, ky + vy*.055), ...S(kx + vx*.02 + (ax-kx)*.12, ky + vy*.02 + (ay-ky)*.12), ...S(kx + wx*.05 + (ax-kx)*.16, ky + wy*.05 + (ay-ky)*.16)],
+      [...S(lerp(kx,ax,.16) - wx*.03, lerp(ky,ay,.16) - wy*.03), ...S(lerp(kx,ax,.4) - wx*.035, lerp(ky,ay,.4) - wy*.035), ...S(lerp(kx,ax,.62) - wx*.012, lerp(ky,ay,.62) - wy*.012)],
+      [...S(lerp(hx,kx,.55) + vx*.02, lerp(hy,ky,.55) + vy*.02), ...S(lerp(hx,kx,.75) + vx*.045, lerp(hy,ky,.75) + vy*.045), ...S(lerp(hx,kx,.93) + vx*.035, lerp(hy,ky,.93) + vy*.035)]], LW * .5, seed + 40);
+    const P = (o, h) => S(ax + fx * o + qx * h, ay + fy * o + qy * h);
+    sketch([...P(-.045,.03), ...P(-.075,-.035), ...P(-.07,-.085), ...P(-.02,-.09), ...P(.05,-.072), ...P(.11,-.088), ...P(.205,-.088), ...P(.225,-.06), ...P(.18,-.035), ...P(.1,-.005), ...P(.045,.035)], seed + 70, { close: true, fill: '#fff', amp: .4, w: LW * .9 });
+    if (fine) strokes([[...P(.165,-.045), ...P(.175,-.08)], [...P(.195,-.05), ...P(.2,-.082)], [...P(-.01,.0), ...P(.01,-.02)], [...P(.05,.02), ...P(.02,-.03), ...P(.03,-.075)], [...P(.095,-.01), ...P(.075,-.04), ...P(.085,-.078)]], LW * .6, seed + 90);
+  };
+
+  arm(4, 1100, -.05); leg(6, 1200); leg(5, 1300);
+
+  // tułów: linia pleców i linia przodu osobno, bez zamykania u góry, żeby bark i szyja wyrastały z korpusu
+  const arch = push ? .035 + m.fat * .1 : m.mode === 'down' ? .1 : lerp(.05, .01, m.mood), br = sin(m.breath * 2 * PI) * (.007 + m.fat * .016), work = push ? m.fat : 0;
+  const axis = k => { const c = arch * sin(PI * clamp(k, 0, 1)) * 1.1; return [hx + tx * tl * k + nx * c, hy + ty * tl * k + ny * c]; };
+  const T = (k, w) => { const c = axis(k); return S(c[0] + nx * w, c[1] + ny * w); }, TT = (...v) => { const p = []; for (let i = 0; i < v.length; i += 2) p.push(...T(v[i], v[i+1])); return p; };
+  const back = TT(-.16,.11, -.04,.15, .1,.13, .26,.085, .4,.088, .56,.116, .72,.14, .86,.138, .96,.112, 1.0,.098), front = TT(1.07,-.075, 1.0,-.096, .9,-.132 - br, .78,-.148 - br, .7,-.146 - br, .64,-.13 - br, .52,-.114 - br * .5, .4,-.1, .27,-.104, .14,-.1, -.16,-.1);
+  g.beginPath(); { const p = [...back, ...front]; g.moveTo(p[0], p[1]); for (let i = 2; i < p.length; i += 2) g.lineTo(p[i], p[i+1]); } g.fillStyle = '#fff'; g.fill();
+  sketch(back, 1400, { amp: .5 }); sketch(front, 1410, { amp: .5 });
+  if (fine) {
+    strokes([TT(.655,-.138 - br, .635,-.09, .665,-.035), ...(m.mode === 'down' || work > .6 ? [] : [TT(1.03,-.075, 1.035,-.02, .99,.03)]), TT(.86,.088, .6,.1, .32,.045)], LW * .75, 1450);          // pierś, obojczyk, najszerszy grzbietu
+    strokes([TT(.6,-.11, .5,-.03, .36,.0), TT(.34,.02, .24,-.005, .17,-.06),                                                             // łuk żebrowy, skos brzucha
+      TT(.55,-.108, .53,-.08, .54,-.052), TT(.44,-.1, .42,-.07, .43,-.042), TT(.33,-.1, .31,-.07, .32,-.045), TT(.58,-.052, .42,-.036, .24,-.046),   // mięśnie brzucha
+      TT(.62,.0, .585,.02, .6,.05), TT(.55,.005, .515,.025, .53,.055), TT(.48,.01, .445,.03, .46,.055),                                      // zębaty przedni
+      TT(.24,-.078, .225,-.07)], LW * .5, 1460);
+    const H = [], nH = 15 + round(work * 6); for (let i = 0; i < nH; i++) { const k = .22 + i / nH * .72, a = J[(i * 9) & 4095] * .012, e = .112 - .55 * (k - .78) * (k - .78) * .3; H.push(TT(k, e + .02, k - .035, e - .02, k - .055, e - .052 + a)); } strokes(H, LW * .42, 1470);   // cień na plecach
+    strokes([0, 1, 2, 3].map(i => TT(.84 - i * .05, .035 - i * .004, .8 - i * .05, .012, .775 - i * .05, -.012)), LW * .42, 1490);                 // cień pod pachą
+  }
+
+  // przepaska: obejmuje uda, rąbek spóźnia się za ruchem
+  const A = thigh[0], B = thigh[1], at = (K, t) => [lerp(hx, K[0], t), lerp(hy, K[1], t)], pa = at(A, .47), pb = at(B, .47), lead = (pa[0] - pb[0]) * f > 0 ? pa : pb, rear = lead === pa ? pb : pa;
+  const sw = m.sway, hemF = [lead[0] + f * .13 + sw * .5, lead[1] - .035 + abs(sw) * .1], hemB = [min(rear[0] * f, hx * f + .02) * f - f * .15 + sw, rear[1] - .02 + abs(sw) * .25], mid = [(hemF[0] + hemB[0]) / 2 + sw * .4, min(hemF[1], hemB[1]) - .035];
+  const hem = t => { const q = 1 - t; return [q*q*hemB[0] + 2*q*t*mid[0] + t*t*hemF[0], q*q*hemB[1] + 2*q*t*mid[1] + t*t*hemF[1]]; }, zig = [];
+  for (let i = 0; i <= 8; i++) { const h = hem(i / 8); zig.push(sx(h[0]), sy(h[1] + (i % 2 ? .022 : 0))); }
+  sketch([...T(.19,.125), ...T(.05,.155), ...zig, ...T(.03,-.115), ...T(.17,-.1)], 1500, { close: true, curve: false, fill: '#fff', amp: .7 });
+  const pl = []; for (let i = 1; i < (fine ? 8 : 5); i++) { const t = i / (fine ? 8 : 5), h = hem(t), a = T(.15, lerp(.12, -.09, t)), b = S(h[0], h[1] + .03 + (i % 3) * .035); pl.push([...a, (a[0] + b[0]) / 2 + sw * u * .25, (a[1] + b[1]) / 2, ...b]); } strokes(pl, LW * .55, 1520);
+  sketch([...T(.19,.13), ...T(.2,0), ...T(.18,-.105)], 1540, { w: LW * 1.1, amp: .4 }); sketch([...T(.13,.135), ...T(.14,0), ...T(.125,-.105)], 1550, { w: LW * .8, amp: .4, passes: 1 });
+  const kn0 = T(.16, -.05), dl = .2 * u; strokes([[kn0[0], kn0[1], kn0[0] + sw * u * .3, kn0[1] + dl * .5, kn0[0] + sw * u * 1.1 - 2, kn0[1] + dl], [kn0[0], kn0[1], kn0[0] + sw * u * .3 + 2, kn0[1] + dl * .4, kn0[0] + sw * u * 1.3 + 3, kn0[1] + dl * .8]], LW * .8, 1560);
+
+  drawHead(T, j[4], j[5], bx, by, f, u, fine);
+  arm(3, 1600, .01);
+}
+
+function drawHead(T, x, y, bx, by, f, u, fine) {
+  const m = man, an = atan2(y - by, x - bx), r = .182, push = m.mode === 'push', tired = m.fat, K = LW * .62;
+  let ux = lerp(cos(an), 0, .4), uy = lerp(sin(an), 1, .4); const l = hypot(ux, uy); ux /= l; uy /= l; const fx = uy * f, fy = -ux * f;
+  const q = (a, b) => [sx(x + fx * a * r + ux * b * r), sy(y + fy * a * r + uy * b * r)], Q = (...v) => { const p = []; for (let i = 0; i < v.length; i += 2) p.push(...q(v[i], v[i+1])); return p; };
+  const ru = r * u, sway = m.sway * -1.5, hang = (a, b, d) => { const p = q(a, b); return [p[0] + sway * d * ru, p[1] + d * ru]; };       // hang: w dół świata, nie głowy
+  const whistle = attempts >= WHISTLE_AT && (m.mode === 'walk' || (push && tired < .35)) && noteOn > clock, smile = attempts >= SMILE_AT && m.mode !== 'down';
+  const pant = m.mode === 'down' || (push && tired > .62), strain = push && ball.mode === 'push' ? clamp(tired * 1.3, .15, 1) : 0;
+
+  // kark i szyja: linia pleców przechodzi bez przerwy w potylicę
+  const nape = q(-.74, -.5), throat = q(.12, -.8), c7 = T(1.0, .098), pit = T(1.07, -.075);
+  g.fillStyle = '#fff'; g.beginPath(); g.moveTo(...T(.94, .1)); g.quadraticCurveTo(...T(1.12, .07), ...nape); g.lineTo(...throat); g.lineTo(...pit); g.lineTo(...T(.92, -.08)); g.fill();
+  strokes([[...c7, ...T(1.13, .06), ...nape]], LW * .95, 1700); strokes([[...pit, (pit[0] + throat[0]) / 2 + f * .01 * u, (pit[1] + throat[1]) / 2, ...throat]], LW * .8, 1704);
+  if (fine) strokes([[...q(-.35, -.62), ...T(1.12, .0), ...T(1.03, -.05)]], LW * .5, 1708);           // mięsień szyi
+
+  // twarz: czoło, prosty nos, usta, podbródek
+  sketch(Q(-.3,1.0, .3,1.02, .72,.84, .9,.56, .94,.34, .94,.34, .87,.2, .98,.02, 1.2,-.22, 1.24,-.29, 1.16,-.37, .97,-.36, .97,-.36, 1.03,-.5, .95,-.56, 1.0,-.66, .9,-.76, .92,-.94, .7,-1.06, .2,-.92, -.3,-.62, -.8,-.5, -1.02,.0, -.9,.6), 1720, { close: true, fill: '#fff', amp: .3, w: K * 1.25 });
+
+  // broda: gęste pasma, z każdą próbą dłuższa
+  const grow = min(1, attempts / 50), len = .22 + grow * .85, tip = (t, k) => hang(lerp(-.12, .92, t), lerp(-.62, -.92, smooth(t * 1.5)), len * k * (.35 + .65 * sin(PI * clamp(t * .86 + .1, 0, 1))));
+  const cheek = t => { const P = [[-.02,.08],[.06,-.2],[.28,-.4],[.56,-.44],[.8,-.4],[1.0,-.46]], k = t * 5, i = min(4, k | 0), w = k - i; return q(lerp(P[i][0], P[i+1][0], w), lerp(P[i][1], P[i+1][1], w)); };
+  const bd = []; for (let i = 0; i <= 5; i++) bd.push(...cheek(i / 5)); bd.push(...q(1.05, -.62), ...q(1.0, -.84)); for (let i = 8; i >= 0; i--) bd.push(...tip(i / 8, i % 2 ? .86 : 1.1)); bd.push(...q(-.26, -.42), ...q(-.2, -.02));
+  sketch(bd, 1760, { close: true, fill: '#fff', amp: .4, w: K });
+  const nB = fine ? 22 : 14, Bv = []; for (let i = 0; i < nB; i++) { const t = i / (nB - 1), a = cheek(.12 + t * .88), b = tip(t, .8 + .25 * J[(i * 5) & 4095]), w = ru * .07 * (i % 2 ? 1 : -1); Bv.push([...a, (a[0] + b[0]) / 2 + w, (a[1] + b[1]) / 2, ...b]); }
+  strokes(Bv, K * .95, 1780); strokes([[...q(-.1,-.0), ...q(-.12,-.3), ...q(.06,-.62)], [...q(-.02,.0), ...q(-.03,-.3), ...q(.16,-.66)], [...q(-.16,-.2), ...q(-.12,-.45), ...q(.0,-.62)]], K * .95, 1784);
+
+  // włosy: ciemna masa loków z postrzępionym obrysem
+  const arc = (t, k) => { const a = PI * lerp(.2, 1.2, t); return q(cos(a) * k - .12, sin(a) * k + .06); }, hr = [];
+  for (let i = 0; i <= 24; i++) hr.push(...arc(i / 24, (i % 2 ? 1.23 : 1.06) + .04 * J[(i * 3) & 4095]));
+  sketch([...hr, ...Q(-.66,-.6, -.46,-.28, -.38,.05, -.18,.24, -.06,.02, .06,-.04, .14,.2, .3,.5, .58,.6)], 1735, { close: true, fill: '#fff', amp: .4, w: K });
+  curls(t => arc(t, 1.03), 15, ru * .13, 1740, K * .95); curls(t => arc(lerp(.05, .98, t), .82), 13, ru * .13, 1744, K * .95); curls(t => arc(lerp(.1, .95, t), .62), 10, ru * .12, 1748, K * .9);
+  if (fine) curls(t => arc(lerp(.2, .8, t), .42), 6, ru * .11, 1750, K * .85);
+  strokes([[...q(.02,.36), ...q(-.02,.15), ...q(.04,-.02)], [...q(.12,.36), ...q(.06,.2), ...q(.08,.0)]], K, 1752);
+  // opaska z luźnymi końcami
+  const e1 = q(-1.12, .2), tail = (d, s) => [e1[0], e1[1], e1[0] - f * ru * .25 + sway * ru, e1[1] + ru * d * .4, e1[0] - f * ru * s + sway * ru * 2.4, e1[1] + ru * d];
+  strokes([tail(.62, .3), tail(.5, .5)], K * 1.3, 1754);
+  sketch(Q(.88,.68, .3,.66, -.4,.5, -1.12,.28, -1.14,.12, -.4,.33, .3,.5, .9,.52), 1756, { close: true, curve: false, fill: '#fff', amp: .25, w: K * 1.1, passes: 1 });
+  // ucho
+  sketch(Q(-.36,.12, -.22,.2, -.08,.1, -.1,-.08, -.2,-.24, -.3,-.16), 1758, { close: true, fill: '#fff', amp: .2, w: K, passes: 1 });
+  if (fine) strokes([[...q(-.28,.08), ...q(-.14,.12), ...q(-.18,-.1)]], K * .75, 1759);
+
+  // oko: powieka, źrenica, dolna linia; mruży się z wysiłku i przy uśmiechu
+  const blink = sin(clock * 1.7) > .985 || sin(clock * 1.13 + 2) > .992, shut = m.mode === 'down' || strain > .94, open = blink || shut ? 0 : 1 - strain * .5 - (smile ? .22 : 0);
+  if (!open) strokes([[...q(.44,.14), ...q(.62,.03), ...q(.82,.13)]], K * 1.5, 1790);
+  else {
+    const e = q(.7, .1 + .02 * open), dark = m.mood < .5 && m.mode !== 'push' ? -.03 : 0;
+    g.fillStyle = INK; g.beginPath(); g.ellipse(e[0], e[1] - dark * ru, max(.9, ru * .085), max(.8, ru * .125 * (.45 + open * .55)), 0, 0, 2 * PI); g.fill();
+    strokes([[...q(.42,.1), ...q(.6,.13 + .17 * open), ...q(.86,.13)]], K * 1.35, 1790); if (fine) strokes([[...q(.5,.03), ...q(.66,-.03), ...q(.8,.02)]], K * .65, 1792);
+  }
+  // brew: opada ku nosowi w wysiłku, unosi się przy uśmiechu
+  const bi = strain * .16 - (smile ? .05 : 0) + (m.mood < .5 ? .05 : 0), up = smile ? .05 : 0;
+  strokes([0, .035, .07].map(o => [...q(.36 + o, .31 + up + strain * .05 - o * .4), ...q(.62, .46 + up - o - bi * .2), ...q(.95 - o * .5, .33 - bi + up - o * .4)]), K * 1.15, 1800);
+  // skrzydełko nosa, bruzda, kość policzkowa, zmarszczki
+  strokes([[...q(1.0,-.22), ...q(.92,-.3), ...q(1.0,-.36)]], K * .95, 1804);
+  if (fine) {
+    const w = [[...q(.86,-.2), ...q(.74,-.26), ...q(.68,-.38)], [...q(.3,-.12), ...q(.46,-.2), ...q(.6,-.17)]];
+    if (smile) w.push([...q(.36,.1), ...q(.25,.16)], [...q(.36,.05), ...q(.24,.04)], [...q(.38,.0), ...q(.28,-.07)]);
+    if (strain > .45 || shut) w.push([...q(.36,.08), ...q(.26,.13)], [...q(.38,.02), ...q(.28,-.03)], [...q(.93,.26), ...q(.86,.22), ...q(.88,.14)]);
+    strokes(w, K * .7, 1806);
+  }
+  // wąsy i usta
+  const mou = (c, d) => strokes([0, .05, .1, .15].map(o => [...q(1.05 - o * .3, -.4 - o * .3), ...q(.84, d - o * .5), ...q(.5 + o * .6, c - o * .7)]), K * 1.15, 1786);
+  if (whistle) { mou(-.5, -.36); const o = q(1.0, -.6); g.fillStyle = '#fff'; g.beginPath(); g.ellipse(o[0], o[1], ru * .17, ru * .15, 0, 0, 2 * PI); g.fill(); g.lineWidth = K; g.strokeStyle = INK; g.stroke(); g.fillStyle = INK; g.beginPath(); g.ellipse(o[0] + f * ru * .05, o[1], ru * .06, ru * .06, 0, 0, 2 * PI); g.fill(); }
+  else if (pant) { const h = .1 + .12 * abs(sin(m.breath * PI)); sketch(Q(1.0,-.5, .7,-.5, .62,-.58 - h * .5, .74,-.62 - h, .98,-.6 - h), 1810, { close: true, fill: '#fff', amp: .2, w: K, passes: 1 }); const o = q(.84, -.57 - h * .5); g.fillStyle = INK; g.beginPath(); g.ellipse(o[0], o[1], ru * .12, ru * (h * .62), 0, 0, 2 * PI); g.fill(); mou(-.66, -.36); }
+  else if (smile) { sketch(Q(1.0,-.5, .8,-.52, .5,-.4, .5,-.4, .6,-.62, .8,-.74, .97,-.64), 1810, { close: true, fill: '#fff', amp: .15, w: K * 1.1, passes: 1 }); strokes([[...q(.58,-.5), ...q(.76,-.62), ...q(.97,-.57)]], K * .7, 1814); strokes([[...q(.46,-.3), ...q(.38,-.4), ...q(.46,-.5)]], K * .9, 1816); mou(-.34, -.38); }
+  else if (strain > .3) { sketch(Q(1.0,-.5, .62,-.52, .64,-.68, .98,-.68), 1810, { close: true, curve: false, fill: '#fff', amp: .15, w: K, passes: 1 }); strokes([[...q(.64,-.6), ...q(.98,-.59)], [...q(.74,-.52), ...q(.75,-.67)], [...q(.86,-.52), ...q(.87,-.67)]], K * .65, 1818); mou(-.6, -.36); }
+  else { sketch(Q(1.0,-.58, .8,-.57, .66,-.68, .82,-.67, .98,-.66), 1810, { close: true, fill: '#fff', amp: .12, w: K * .9, passes: 1 }); mou(-.76, -.36); }
+  // kropla potu na skroni
+  if (push && tired > .4) { const t = (clock * .7) % 1, d = q(.34 - t * .06, .3 - t * .62), h = ru * .15 * smooth(t * 5); g.beginPath(); g.moveTo(d[0], d[1] - h * 1.3); g.quadraticCurveTo(d[0] + h, d[1] + h * .6, d[0], d[1] + h * .7); g.quadraticCurveTo(d[0] - h, d[1] + h * .6, d[0], d[1] - h * 1.3); g.fillStyle = '#fff'; g.fill(); g.lineWidth = K * .8; g.strokeStyle = INK; g.stroke(); }
+}
+
+function drawBits() {
+  g.strokeStyle = INK; g.lineWidth = LW * .7; g.beginPath();
+  for (const d of dust) { const x = sx(d.x), y = sy(d.y); g.moveTo(x, y); g.lineTo(x - d.vx * 2.6, y + d.vy * 2.6); } g.stroke();
+  for (const n of notes) {
+    const t = n.t / 1.5, u = cam.scale, x = sx(n.x + n.f * t * .5 + sin(n.t * 5 + n.k * 6) * .06), y = sy(n.y + .15 + t * .9), h = .2 * u * (1 - t * .3), w = LW * .8 * (1 - t * t);
+    if (w < .15) continue; g.lineWidth = w; g.beginPath(); g.ellipse(x + jit(9) * .5, y, h * .26, h * .19, -.4, 0, 2 * PI); g.fillStyle = INK; g.fill();
+    g.moveTo(x + h * .25, y); g.lineTo(x + h * .27 + jit(11) * .6, y - h * .95); if (n.k > .4) g.quadraticCurveTo(x + h * .6, y - h * .75, x + h * .55, y - h * .4); g.stroke();
+  }
+}
+
+function render() {
+  const bn = floor(clock * (calm.matches ? 3 : 12)); if (bn !== boilN) { boilN = bn; boil = (boil + 1 + (bn * 5 & 3)) & 4095; }
+  g.setTransform(dpr, 0, 0, dpr, 0, 0); g.fillStyle = '#fff'; g.fillRect(0, 0, W, H); g.lineCap = g.lineJoin = 'round';
+  LW = clamp(cam.scale / 42, 1.05, 2.1);
+  drawFar(); drawTitle(); drawGround(); drawTally(); drawThread(); drawBall(); drawMan(); drawBits(); drawHints();
+}
+
+/* ───────── podpowiedzi bez słów: klawisz albo palec, okrąg zaciskający się na stopie ───────── */
+let touchUI = matchMedia('(pointer: coarse)').matches, hintA = 0;
+const pops = [];
+const beatPhase = () => { const s = ready ? clock - readyAt : clock - man.lastTap; return (s % BEAT) / BEAT; };
+const cueFoot = () => { if (ready) return man.foot[1].s; const F = man.foot[1 - man.next]; return F.t < 1 ? F.to : man.foot[man.next].s; };
+function stepHints() {
+  const on = (!learned && (ready || ball.mode === 'push')) || (ready && clock - readyAt > 6) || (ball.mode === 'push' && clock - man.lastTap > 2.5);
+  hintA = clamp(hintA + (on ? 2.2 : -1.6) * DT, 0, 1);
+  for (let i = pops.length; i--;) if ((pops[i].t += DT) > .45) pops.splice(i, 1);
+}
+function drawHints() {
+  const u = cam.scale, m = man;
+  // zawrót głowy po klepaniu na oślep
+  if (m.dizzy > 0) { const k = min(1, m.dizzy * 3), p = [], cx = sx(m.j[4]), cy = sy(m.j[5] + .4); for (let i = 0; i < 26; i++) { const a = i * .62 + clock * 9, r = (.03 + i * .0062) * u; p.push(cx + cos(a) * r * 1.25, cy + sin(a) * r * .62); } g.globalAlpha = k; sketch(p, 1900, { passes: 1, w: LW * .8, amp: .5 }); g.globalAlpha = 1; }
+  for (const p of pops) {
+    const t = p.t / .45, x = sx(p.x), y = sy(p.y), L = []; g.globalAlpha = 1 - t * t;
+    if (p.ok) { for (let i = 0; i < 9; i++) { const a = PI * (i / 8), r1 = (.2 + t * .22) * u, r2 = r1 + .13 * u * (1 - t); L.push([x + cos(a) * r1, y - sin(a) * r1, x + cos(a) * r2, y - sin(a) * r2]); } strokes(L, LW * 1.1, 1910); }
+    else { const r = p.r * u; g.strokeStyle = INK; g.lineWidth = LW * 1.1; for (let i = 0; i < 7; i++) { const a = i * .9 + .3, o = t * .2 * u, dx = cos(a) * o, dy = sin(a) * o + t * t * .35 * u, w = (i % 2 ? 1 : -1) * t * .5; g.beginPath(); g.arc(x + dx, y + dy, r, a + w, a + w + .58); g.stroke(); } }   // za wcześnie: okrąg pęka
+  }
+  g.globalAlpha = 1; if (hintA <= 0) return;
+  const ph = beatPhase(), press = ph > .84 ? smooth((ph - .84) / .16) : ph < .22 ? 1 - smooth((ph - .06) / .16) : 0, A = smooth(hintA);
+
+  // okrąg: duży i blady tuż po kroku, ciasny i czarny w chwili stąpnięcia
+  { const s = cueFoot(), x = sx(groundX(s) + .05), y = sy(groundYs(s) + .05), r = lerp(.62, .17, ph) * u, k = ph * ph;
+    g.globalAlpha = A * lerp(.25, 1, k); g.strokeStyle = INK;
+    for (let q = 0; q < 2; q++) { g.beginPath(); g.ellipse(x + jit(q + 60) * .8, y + jit(q + 62) * .8, r * (1 + jit(q + 64) * .025), r * (1 + jit(q + 66) * .025), 0, q * 2 + jit(q + 68), q * 2 + jit(q + 68) + 6.1); g.lineWidth = LW * (q ? .5 : lerp(.7, 1.6, k)); g.stroke(); } }
+
+  g.globalAlpha = A;
+  const ox = m.j[4] - .2, oy = m.j[5] + .56;
+  if (touchUI) {
+    const h = .56, c = cos(.3), s = sin(.3), d = -.13 * (1 - press), P = (a, b) => { b += d; return [sx(ox + .02 + (a * c + (b - 1) * s) * h), sy(oy + .92 + (-a * s + (b - 1) * c) * h)]; };
+    const rip = ph < .5 ? ph / .5 : 0, tip = [sx(ox + .02), sy(oy + .92)];
+    for (let q = 0; q < 2; q++) { const r = (.1 + q * .1 + rip * .12) * u; g.globalAlpha = A * (press > .5 ? 1 : rip ? 1 - rip : 0); g.beginPath(); g.arc(tip[0], tip[1], r, PI * 1.02 + jit(q + 70) * .05, PI * 2.12 + jit(q + 72) * .05); g.lineWidth = LW * .9; g.strokeStyle = INK; g.stroke(); }
+    g.globalAlpha = A;
+    const o = [[-.1,.42],[-.105,.86],[-.07,.98],[.03,1],[.1,.93],[.105,.55],[.16,.6],[.27,.57],[.3,.46],[.36,.51],[.46,.47],[.48,.36],[.54,.4],[.63,.34],[.64,.12],[.58,-.18],[.5,-.36],[.5,-.52],[.04,-.52],[.02,-.36],[-.14,-.12],[-.36,.12],[-.4,.24],[-.3,.29],[-.1,.12]];
+    sketch(o.flatMap(v => P(v[0], v[1])), 1930, { close: true, fill: '#fff', amp: .5 });
+    strokes([[...P(.105,.5), ...P(.11,.24)], [...P(.3,.44), ...P(.3,.22)], [...P(.48,.34), ...P(.47,.18)], [...P(-.06,.93), ...P(.0,.86), ...P(.07,.92)], [...P(.0,-.4), ...P(.5,-.4)]], LW * .6, 1940);
+  } else {
+    // skrawek klawiatury; spacja zapada się i czernieje w chwili naciśnięcia
+    const key = (x, y, w, h, p, seed, main) => {
+      const dep = .06, o = dep * p, c = .045 * u, X0 = sx(ox + x), X1 = sx(ox + x + w), T0 = sy(oy + y + h - o), B0 = sy(oy + y - o), B1 = sy(oy + y - dep), col = main ? INK : '#8a8a8a', w1 = main ? LW : LW * .6;
+      const cap = (a, b) => [X0 + c, a, X1 - c, a, X1, a + c, X1, b - c, X1 - c, b, X0 + c, b, X0, b - c, X0, a + c];
+      sketch(cap(T0, B1), seed, { close: true, curve: false, fill: '#fff', w: w1, amp: .4, color: col, passes: 1 }); sketch(cap(T0, B0), seed + 20, { close: true, curve: false, fill: main && p > .5 ? INK : '#fff', w: w1, amp: .4, color: col, passes: 1 });
+      return (T0 + B0) / 2; };
+    for (let i = 0; i < 6; i++) key(-.76 + i * .255, .52, .21, .17, 0, 1950 + i * 3, false);
+    for (let i = 0; i < 6; i++) key(-.69 + i * .255, .29, .21, .17, 0, 1970 + i * 3, false);
+    key(-.76, .06, .21, .17, 0, 1990, false); key(.61, .06, .21, .17, 0, 1994, false);
+    const cy = key(-.51, .06, 1.08, .17, press, 2000, true), b = .035 * u, w = .16 * u, cx = sx(ox + .03);
+    sketch([cx - w, cy - b * .4, cx - w, cy + b, cx + w, cy + b, cx + w, cy - b * .4], 2040, { curve: false, amp: .3, w: LW * .9, passes: 1, color: press > .5 ? '#fff' : INK });
+  }
+  g.globalAlpha = 1;
+}
+
+/* ───────── dźwięk ───────── */
+let noteOn = 0;
+const audio = (() => {
+  let ac = null, out, pen, penF, penG, br, brF, brG, noise, muted = false, stroke = 0, mel = 0, wasOpen = false;
+  const scale = [0, 2, 4, 7, 9, 12, 14, 16], r = rng(311);
+  const phraseA = [4, 5, 4, 2, 3, 1, -1], phraseB = [4, 5, 7, 6, 5, 3, 4, -1], phraseC = [2, 3, 4, 2, 1, 0, -1];
+  const tune = [...phraseA, ...phraseB, ...phraseA, ...phraseC], durs = [.26, .26, .4, .22, .26, .5, .75];
+  const src = () => { const s = ac.createBufferSource(); s.buffer = noise; s.loop = true; return s; };
+  function build() {
+    const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
+    ac = new AC(); out = ac.createGain(); out.gain.value = muted ? 0 : .8; const comp = ac.createDynamicsCompressor(); out.connect(comp); comp.connect(ac.destination);
+    noise = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate); const d = noise.getChannelData(0); let grain = 0;
+    for (let i = 0; i < d.length; i++) { if (i % 23 === 0) grain = .35 + .65 * r(); d[i] = (r() * 2 - 1) * grain; }
+    pen = src(); penF = ac.createBiquadFilter(); penF.type = 'bandpass'; penF.frequency.value = 2600; penF.Q.value = .9; penG = ac.createGain(); penG.gain.value = 0; pen.connect(penF); penF.connect(penG); penG.connect(out); pen.start();
+    br = src(); br.playbackRate.value = .7; brF = ac.createBiquadFilter(); brF.type = 'bandpass'; brF.frequency.value = 600; brF.Q.value = 1.3; brG = ac.createGain(); brG.gain.value = 0; br.connect(brF); brF.connect(brG); brG.connect(out); br.start(0, .7);
+  }
+  function hit(f0, f1, dur, vol, type = 'sine') { if (!ac || ac.state !== 'running') return; const t = ac.currentTime, o = ac.createOscillator(), v = ac.createGain(); o.type = type; o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + dur); v.gain.setValueAtTime(vol, t); v.gain.exponentialRampToValueAtTime(.0008, t + dur); o.connect(v); v.connect(out); o.start(t); o.stop(t + dur + .02); }
+  function burst(freq, dur, vol) { if (!ac || ac.state !== 'running') return; const t = ac.currentTime, s = src(), f = ac.createBiquadFilter(), v = ac.createGain(); f.type = 'bandpass'; f.frequency.value = freq; v.gain.setValueAtTime(vol, t); v.gain.exponentialRampToValueAtTime(.0008, t + dur); s.connect(f); f.connect(v); v.connect(out); s.start(t, r()); s.stop(t + dur + .02); }
+  return {
+    start() { try { if (!ac) build(); if (ac && ac.state !== 'running') ac.resume().catch(() => {}); } catch (e) {} },
+    mute() { muted = !muted; if (ac) out.gain.setTargetAtTime(muted ? 0 : .8, ac.currentTime, .02); },
+    sleep(h) { if (!ac) return; if (h) { wasOpen = ac.state === 'running'; ac.suspend().catch(() => {}); } else if (wasOpen) ac.resume().catch(() => {}); },
+    frame(dt) {
+      if (!ac || ac.state !== 'running') return;
+      const t = ac.currentTime, speed = ball.mode === 'wind' ? ball.spin * .55 : abs(ball.v), k = clamp(speed / 12, 0, 1);
+      stroke += dt * (3 + speed * 2.4); const s = .35 + .65 * abs(sin(stroke * PI));      // pojedyncze pociągnięcia pióra
+      penG.gain.setTargetAtTime(speed < .03 ? 0 : (.05 + .3 * sqrt(k)) * s, t, .018);
+      penF.frequency.setTargetAtTime(1900 + 2600 * k + 700 * sin(stroke * 2.1), t, .03);
+      const b = man.breath, f = man.fat, inn = b < .42, e = inn ? sin(PI * b / .42) : sin(PI * (b - .42) / .58);
+      brG.gain.setTargetAtTime(e * (inn ? .5 : 1) * (.012 + .34 * Math.pow(f, 1.4)), t, .02); brF.frequency.setTargetAtTime((inn ? 1150 : 620) + 200 * e, t, .04);
+    },
+    shove(q) { hit(lerp(95, 125, q), 55, .16, .22 + .2 * q); burst(480, .1, .12); },
+    step(v = 1) { burst(900, .07, .16 * v); hit(160, 70, .06, .12 * v); },
+    thump() { hit(90, 34, .45, .7); burst(300, .2, .3); },
+    whistle(vol) {
+      const n = tune[mel % tune.length], d = durs[mel % 7]; mel++; if (n < 0) return .9; noteOn = clock + d * .92;
+      if (ac && ac.state === 'running') { const t = ac.currentTime, f = 880 * Math.pow(2, scale[n] / 12), o = ac.createOscillator(), v = ac.createGain(), l = ac.createOscillator(), lg = ac.createGain();
+        o.frequency.setValueAtTime(f * .955, t); o.frequency.exponentialRampToValueAtTime(f, t + .06); l.frequency.value = 5.6; lg.gain.value = f * .008; l.connect(lg); lg.connect(o.frequency);
+        v.gain.setValueAtTime(0, t); v.gain.linearRampToValueAtTime(.085 * vol, t + .04); v.gain.setValueAtTime(.085 * vol, t + d * .7); v.gain.linearRampToValueAtTime(0, t + d); o.connect(v); v.connect(out); o.start(t); l.start(t); o.stop(t + d + .02); l.stop(t + d + .02); }
+      return d;
+    }
+  };
+})();
+
+/* ───────── wejście, rozmiar, pętla ───────── */
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) { touchUI = false; tap(); } }
+  else if (e.code === 'KeyM' && !e.repeat) audio.mute();
+});
+cv.addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' && e.button) return; e.preventDefault(); if (e.pointerType !== 'mouse') touchUI = true; tap(); });
+cv.addEventListener('pointerup', () => audio.start());            // iOS odblokowuje dźwięk dopiero po puszczeniu
+cv.addEventListener('touchstart', e => e.preventDefault(), { passive: false });
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+function resize() {
+  W = innerWidth || 1; H = innerHeight || 1; const cap = [2, 1.5, 1.25, 1][quality];
+  dpr = min(devicePixelRatio || 1, cap); cv.width = round(W * dpr); cv.height = round(H * dpr);
+  base = min(H / 9.6, W / 8.6); cam.scale = base * cam.z;
+}
+addEventListener('resize', resize); resize(); pose(); man.fc = man.px; pose(); stepCam();
+
+let last = 0, acc = 0, slow = 0;
+document.addEventListener('visibilitychange', () => { last = 0; audio.sleep(document.hidden); });
+function frame(t) {
+  requestAnimationFrame(frame);
+  if (!last) { last = t; render(); return; }
+  let dt = (t - last) / 1000; last = t;
+  // gdy telefon nie trzyma 60 kl./s, najpierw spada rozdzielczość, potem gładkość łuków
+  if (dt > .0205 && dt < .2) slow++; else slow = max(0, slow - .5);
+  if (slow > 80 && quality < 3) { quality++; slow = 0; resize(); }
+  if (abs(dt - 1 / 60) < .002) dt = 1 / 60;
+  acc += min(dt, .1); while (acc >= DT - 1e-6) { step(); acc -= DT; }
+  audio.frame(dt); render();
+}
+requestAnimationFrame(frame);
+/*TEST*/
+})();
+</script>
+</body>
+</html>
